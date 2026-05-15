@@ -1,0 +1,186 @@
+# =============================================================================
+#  Vaillant Genia Air — derived sensors, alerts and metrics for Home Assistant
+# =============================================================================
+#
+#  Purpose: turn the raw eBUS registers exposed by `ebusd` into the small set
+#  of metrics that actually matter day-to-day: compressor health, instant COP,
+#  flow ΔT, and a handful of binary alerts that catch the most common faults.
+#
+#  Scope: Vaillant Genia Air heat pump only. DHW (domestic hot water) is NOT
+#  monitored here — many installations (including the author's) use a separate
+#  appliance for that, controlled by smart plugs with power metering. The
+#  package focuses exclusively on the heat pump's heating/cooling cycle.
+#
+#  Conventions:
+#  - All entity unique_ids are in English so other languages can be overlaid
+#    via Home Assistant's `customize.yaml` (see README and docs/CUSTOMIZE.md).
+#  - The package assumes the ebusd MQTT integration is publishing under its
+#    default topic prefix (`ebusd`). If you renamed the `hmu` or `ctls2`
+#    circuits in the ebusd add-on, search-and-replace the source entities
+#    here accordingly.
+#  - Requires the upstream entity `sensor.ebusd_hmu_currentconsumedpower`,
+#    `sensor.ebusd_hmu_currentyieldpower`, `sensor.ebusd_hmu_state_state`,
+#    `sensor.ebusd_hmu_currentcompressorutil`,
+#    `sensor.ebusd_hmu_waterthroughput`, `sensor.ebusd_hmu_currenterror_error`,
+#    `sensor.ebusd_hmu_status01_temp1`, `sensor.ebusd_hmu_status01_temp1_2`
+#    and `sensor.ebusd_ctls2_maintenancedue_yesno`.
+#
+#  Install: drop into `<config>/packages/heat_pump_genia_air.yaml`. The
+#  packages directory must be enabled in `configuration.yaml`:
+#       homeassistant:
+#         packages: !include_dir_named packages
+#
+#  License: MIT. See LICENSE in the repository root.
+# =============================================================================
+
+template:
+  - sensor:
+
+      # ── Heating ΔT (flow − return) ──────────────────────────────────────────
+      # Healthy value range on a working Genia Air during heating: 4–8 K. A
+      # sustained ΔT above 10 K with the compressor at >20 % utilisation is a
+      # symptom of low flow (clogged filter, closed valve, air in the loop).
+      - name: "Heat pump heating delta T"
+        unique_id: heat_pump_heating_delta_t
+        unit_of_measurement: "K"
+        device_class: temperature
+        state_class: measurement
+        icon: mdi:thermometer-chevron-down
+        availability: >
+          {{ states('sensor.ebusd_hmu_status01_temp1') not in ['unavailable','unknown','None','none']
+             and states('sensor.ebusd_hmu_status01_temp1_2') not in ['unavailable','unknown','None','none'] }}
+        state: >
+          {% set flow   = states('sensor.ebusd_hmu_status01_temp1')   | float(0) %}
+          {% set return_temp = states('sensor.ebusd_hmu_status01_temp1_2') | float(0) %}
+          {{ (flow - return_temp) | round(2) }}
+
+      # ── Instantaneous COP (Coefficient of Performance) ──────────────────────
+      # COP = thermal output / electrical input. The eBUS register
+      # `currentyieldpower` is defined as net heat *delivered to the circuit*
+      # (i.e. it already excludes the electrical input), so the real input-to-
+      # output COP is `(yield + consumed) / consumed`. Set unavailable when the
+      # compressor is off (consumed ≈ 0) to avoid division by zero and noise.
+      - name: "Heat pump COP instantaneous"
+        unique_id: heat_pump_cop_instantaneous
+        state_class: measurement
+        icon: mdi:gauge
+        availability: >
+          {{ states('sensor.ebusd_hmu_currentyieldpower')   not in ['unavailable','unknown','None']
+             and states('sensor.ebusd_hmu_currentconsumedpower') not in ['unavailable','unknown','None']
+             and (states('sensor.ebusd_hmu_currentconsumedpower') | float(0)) > 0.05 }}
+        state: >
+          {% set yield_kw    = states('sensor.ebusd_hmu_currentyieldpower')   | float(0) %}
+          {% set consumed_kw = states('sensor.ebusd_hmu_currentconsumedpower') | float(0) %}
+          {% if consumed_kw > 0.05 %}
+            {{ ((yield_kw + consumed_kw) / consumed_kw) | round(2) }}
+          {% else %}
+            unavailable
+          {% endif %}
+
+      # ── Compressor state (human-readable) ───────────────────────────────────
+      # Translates the raw `state` enum exposed by the HMU into English text.
+      # Values are derived empirically from a Genia Air HMU00 SW=0901 HW=5103;
+      # other firmware revisions may publish additional or different codes,
+      # in which case the fallback `State <n>` keeps the entity functional.
+      - name: "Heat pump compressor state"
+        unique_id: heat_pump_compressor_state
+        icon: mdi:state-machine
+        state: >
+          {% set s     = states('sensor.ebusd_hmu_state_state') %}
+          {% set onoff = states('sensor.ebusd_hmu_state_onoff') | int(0) %}
+          {% set util  = states('sensor.ebusd_hmu_currentcompressorutil') | float(0) %}
+          {% if s in ['unavailable','unknown'] %}
+            unknown
+          {% elif s == '0' %}
+            {% if onoff == 192 %}Standby (ready){% else %}Off{% endif %}
+          {% elif s == '1' %}
+            Waiting
+          {% elif s == '9' %}
+            Heating ({{ util | round(0) }}%)
+          {% elif s == '17' %}
+            Cooling ({{ util | round(0) }}%)
+          {% elif s == '129' %}
+            Heating DHW
+          {% elif s == '11' %}
+            ⚠️ ERROR
+          {% else %}
+            State {{ s }}
+          {% endif %}
+
+      # ── Electrical input (kW) ───────────────────────────────────────────────
+      # Simple unit-correct alias over the eBUS register. Useful as a
+      # measurement source for HA Energy dashboards and ML training features.
+      - name: "Heat pump power input"
+        unique_id: heat_pump_power_input
+        unit_of_measurement: "kW"
+        device_class: power
+        state_class: measurement
+        icon: mdi:lightning-bolt
+        availability: >
+          {{ states('sensor.ebusd_hmu_currentconsumedpower') not in ['unavailable','unknown','None'] }}
+        state: "{{ states('sensor.ebusd_hmu_currentconsumedpower') | float(0) | round(2) }}"
+
+      # ── Thermal output (kW) ─────────────────────────────────────────────────
+      - name: "Heat pump power output"
+        unique_id: heat_pump_power_output
+        unit_of_measurement: "kW"
+        device_class: power
+        state_class: measurement
+        icon: mdi:fire
+        availability: >
+          {{ states('sensor.ebusd_hmu_currentyieldpower') not in ['unavailable','unknown','None'] }}
+        state: "{{ states('sensor.ebusd_hmu_currentyieldpower') | float(0) | round(2) }}"
+
+  # ===========================================================================
+  #  Binary sensors — fault alerts (device_class=problem)
+  # ===========================================================================
+  - binary_sensor:
+
+      # ── Low water flow while compressor is running ─────────────────────────
+      # `waterthroughput` is reported in L/h. Below ~200 L/h with the
+      # compressor at >20 % utilisation is a clear low-flow fault. Filter the
+      # 0 case explicitly to avoid false positives when the sensor times out.
+      - name: "Heat pump low water flow"
+        unique_id: heat_pump_low_water_flow
+        device_class: problem
+        icon: mdi:water-alert
+        state: >
+          {% set flow_lh = states('sensor.ebusd_hmu_waterthroughput')         | float(0) %}
+          {% set util    = states('sensor.ebusd_hmu_currentcompressorutil')   | float(0) %}
+          {{ util > 20 and flow_lh > 0 and flow_lh < 200 }}
+
+      # ── ΔT anomaly (>10 K with active compressor) ──────────────────────────
+      - name: "Heat pump delta T anomaly"
+        unique_id: heat_pump_delta_t_anomaly
+        device_class: problem
+        icon: mdi:alert-circle
+        state: >
+          {% set dt   = states('sensor.heat_pump_heating_delta_t')         | float(0) %}
+          {% set util = states('sensor.ebusd_hmu_currentcompressorutil')   | float(0) %}
+          {{ util > 20 and (dt | abs) > 10 }}
+
+      # ── Scheduled maintenance due ───────────────────────────────────────────
+      # The CTLS2 controller exposes a yes/no flag that flips when the unit
+      # estimates it has reached its service threshold (hours of runtime,
+      # mostly). Surfacing it as a binary_sensor lets the user wire it into
+      # their notification of choice.
+      - name: "Heat pump maintenance due"
+        unique_id: heat_pump_maintenance_due
+        device_class: problem
+        icon: mdi:wrench-clock
+        state: >
+          {% set d = states('sensor.ebusd_ctls2_maintenancedue_yesno') %}
+          {{ d == 'yes' or d == '1' }}
+
+      # ── Active error condition ──────────────────────────────────────────────
+      # Triggers either when state=11 (HMU's hard-error code) or when the
+      # `currenterror_error` register reports a non-empty/non-zero value.
+      - name: "Heat pump error active"
+        unique_id: heat_pump_error_active
+        device_class: problem
+        icon: mdi:alert-octagon
+        state: >
+          {% set s  = states('sensor.ebusd_hmu_state_state') %}
+          {% set ce = states('sensor.ebusd_hmu_currenterror_error') %}
+          {{ s == '11' or (ce not in ['unavailable','unknown','None','none','0']
+                            and ce | string | length > 0) }}

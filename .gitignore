@@ -1,0 +1,20 @@
+# Backup files
+*.bak
+*.bak.*
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Editor / IDE
+.idea/
+.vscode/
+
+# Temporary
+.tmp_*
+*.tmp
+
+# Python (if anyone adds tooling scripts later)
+__pycache__/
+*.pyc
+.venv/

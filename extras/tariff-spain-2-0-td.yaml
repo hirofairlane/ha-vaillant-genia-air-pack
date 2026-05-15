@@ -1,0 +1,102 @@
+# =============================================================================
+#  Spain 2.0TD electricity tariff — generic template (any retailer)
+# =============================================================================
+#
+#  Produces two sensors with the current buy / sell price (€/kWh) according to
+#  the Spanish 2.0TD ToU schedule:
+#      P1 (peak)   weekdays 10–14, 18–22
+#      P2 (mid)    weekdays 08–10, 14–18, 22–24
+#      P3 (valley) weekdays 00–08  +  weekends  +  national holidays
+#
+#  Prices below are PLACEHOLDERS. Replace them with your own retailer's
+#  values (set them in `secrets.yaml` for easy updates, see commented option).
+#
+#  Optional override: create an `input_boolean.force_holiday_today` and
+#  toggle it ON to make the engine treat the current day as P3 (useful for
+#  regional / autonomous-community holidays that aren't on the national list).
+#
+#  This file is OPTIONAL — the heat-pump package works without it. Enable
+#  it only if you want the current ToU period available as a sensor (e.g.
+#  for use by the AI Energy Optimizer add-on, or for your own dashboards).
+# =============================================================================
+
+# Uncomment if you prefer to keep prices out of version control:
+# secrets.yaml entries would look like:
+#   tariff_p1_buy: 0.222745
+#   tariff_p2_buy: 0.150591
+#   tariff_p3_buy: 0.114377
+#   tariff_p1_sell: 0.010916
+#   tariff_p2_sell: 0.010643
+#   tariff_p3_sell: 0.000169
+#
+# Then in the template below, replace the hard-coded numbers with e.g.
+#   {% set P1 = states('input_number.tariff_p1_buy') | float(...) %}
+
+template:
+  - sensor:
+      - name: "Electricity buy price"
+        unique_id: electricity_buy_price_eur_per_kwh
+        unit_of_measurement: "€/kWh"
+        state_class: measurement
+        device_class: monetary
+        state: >
+          {% set hour = now().hour %}
+          {% set wd   = now().weekday() %}
+          {% set today = (now().month, now().day) %}
+          {# Spanish national fixed-date holidays (treated as P3) #}
+          {% set fixed = [(1,1),(1,6),(5,1),(8,15),(10,12),(11,1),(12,6),(12,8),(12,25)] %}
+          {% set forced = is_state('input_boolean.force_holiday_today','on') %}
+          {% set is_holiday = today in fixed or forced or wd >= 5 %}
+          {% set P1 = 0.222745 %}{# replace with your retailer's P1 buy price #}
+          {% set P2 = 0.150591 %}
+          {% set P3 = 0.114377 %}
+          {% if is_holiday %}{{ P3 }}
+          {% elif (10 <= hour < 14) or (18 <= hour < 22) %}{{ P1 }}
+          {% elif (8 <= hour < 10) or (14 <= hour < 18) or hour >= 22 %}{{ P2 }}
+          {% else %}{{ P3 }}
+          {% endif %}
+
+      - name: "Electricity sell price"
+        unique_id: electricity_sell_price_eur_per_kwh
+        unit_of_measurement: "€/kWh"
+        state_class: measurement
+        device_class: monetary
+        state: >
+          {% set hour = now().hour %}
+          {% set wd   = now().weekday() %}
+          {% set today = (now().month, now().day) %}
+          {% set fixed = [(1,1),(1,6),(5,1),(8,15),(10,12),(11,1),(12,6),(12,8),(12,25)] %}
+          {% set forced = is_state('input_boolean.force_holiday_today','on') %}
+          {% set is_holiday = today in fixed or forced or wd >= 5 %}
+          {% set S1 = 0.010916 %}{# replace with your retailer's P1 sell price #}
+          {% set S2 = 0.010643 %}
+          {% set S3 = 0.000169 %}
+          {% if is_holiday %}{{ S3 }}
+          {% elif (10 <= hour < 14) or (18 <= hour < 22) %}{{ S1 }}
+          {% elif (8 <= hour < 10) or (14 <= hour < 18) or hour >= 22 %}{{ S2 }}
+          {% else %}{{ S3 }}
+          {% endif %}
+
+      - name: "Electricity tariff period"
+        unique_id: electricity_tariff_period
+        icon: mdi:cash-clock
+        state: >
+          {% set hour = now().hour %}
+          {% set wd   = now().weekday() %}
+          {% set today = (now().month, now().day) %}
+          {% set fixed = [(1,1),(1,6),(5,1),(8,15),(10,12),(11,1),(12,6),(12,8),(12,25)] %}
+          {% set forced = is_state('input_boolean.force_holiday_today','on') %}
+          {% set is_holiday = today in fixed or forced or wd >= 5 %}
+          {% if is_holiday %}P3
+          {% elif (10 <= hour < 14) or (18 <= hour < 22) %}P1
+          {% elif (8 <= hour < 10) or (14 <= hour < 18) or hour >= 22 %}P2
+          {% else %}P3
+          {% endif %}
+
+# Optional helper for forcing the day as P3 from the HA UI:
+#
+# input_boolean:
+#   force_holiday_today:
+#     name: Force today as P3 (regional holiday)
+#     initial: off
+#     icon: mdi:calendar-star
